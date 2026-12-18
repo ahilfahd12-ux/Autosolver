@@ -1,4 +1,4 @@
-
+```yaml
 name: Build Android APK
 
 "on":
@@ -8,36 +8,135 @@ name: Build Android APK
       - 'AutoPlayHub_Android_Studio_Project (1).zip'
       - '.github/workflows/build.yml'
 
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Build AutoPlayHub APK
     runs-on: ubuntu-latest
+    timeout-minutes: 40
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - name: Validate project ZIP
+        run: |
+          set -euo pipefail
+          ZIP="AutoPlayHub_Android_Studio_Project (1).zip"
+
+          if [ ! -s "$ZIP" ]; then
+            echo "::error::Project ZIP is missing or empty: $ZIP"
+            exit 1
+          fi
+
+          unzip -t "$ZIP"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
 
-      - uses: android-actions/setup-android@v3
-
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Extract project
-        run: unzip -q "AutoPlayHub_Android_Studio_Project (1).zip" -d project
-
-      - name: Generate wrapper and build APK
-        working-directory: project
+      - name: Extract Android project
         run: |
-          gradle wrapper --gradle-version 8.9 --distribution-type bin
-          chmod +x gradlew
-          ./gradlew --no-daemon assembleDebug
+          set -euo pipefail
+          mkdir -p project
+          unzip -q "AutoPlayHub_Android_Studio_Project (1).zip" -d project
 
-      - uses: actions/upload-artifact@v4
+      - name: Locate Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import os
+          from pathlib import Path
+
+          base = Path("project")
+
+          settings = [
+              *base.rglob("settings.gradle"),
+              *base.rglob("settings.gradle.kts")
+          ]
+
+          candidates = [p.parent for p in settings]
+
+          if not candidates:
+              raise SystemExit("ERROR: No Gradle settings file found in the ZIP.")
+
+          with_app = [
+              p for p in candidates
+              if (p / "app" / "build.gradle").is_file()
+              or (p / "app" / "build.gradle.kts").is_file()
+          ]
+
+          selected = min(
+              with_app or candidates,
+              key=lambda p: len(p.parts)
+          )
+
+          print(f"Android project root: {selected.resolve()}")
+
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"PROJECT_DIR={selected.resolve()}\n")
+          PY
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          echo "Java version:"
+          java -version
+
+          echo "Gradle version:"
+          gradle --version
+
+          echo "Building APK..."
+          gradle --no-daemon --stacktrace assembleDebug
+
+      - name: Collect APK files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p apk-artifacts
+
+          find "$PROJECT_DIR" \
+            -type f \
+            -path '*/build/outputs/apk/debug/*.apk' \
+            -print0 |
+          while IFS= read -r -d '' apk; do
+            cp "$apk" "apk-artifacts/$(basename "$apk")"
+          done
+
+          if ! compgen -G "apk-artifacts/*.apk" > /dev/null; then
+            echo "::error::Build completed but no debug APK was found."
+            find "$PROJECT_DIR" -type d -path '*/build/outputs/*' -print
+            exit 1
+          fi
+
+          echo "Generated APK files:"
+          ls -lh apk-artifacts/
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
           name: AutoPlayHub-APK
-          path: project/app/build/outputs/apk/debug/*.apk
+          path: apk-artifacts/*.apk
           if-no-files-found: error
+          retention-days: 30
