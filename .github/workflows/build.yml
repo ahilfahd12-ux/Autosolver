@@ -1,4 +1,3 @@
-```yaml
 name: Build Android APK
 
 "on":
@@ -12,125 +11,103 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-apk-build-${{ github.ref }}
+  group: android-apk-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
     name: Build AutoPlayHub APK
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
+
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Validate project ZIP
+        shell: bash
         run: |
           set -euo pipefail
           ZIP="AutoPlayHub_Android_Studio_Project (1).zip"
-
-          if [ ! -s "$ZIP" ]; then
-            echo "::error::Project ZIP is missing or empty: $ZIP"
-            exit 1
-          fi
-
+          test -s "$ZIP" || { echo "::error::Project ZIP missing or empty"; exit 1; }
           unzip -t "$ZIP"
 
-      - name: Set up Java 17
+      - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
 
-      - name: Set up Gradle 8.9
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Extract Android project
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          test -n "$SDKMANAGER" || { echo "::error::Android SDK manager not found"; exit 1; }
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "platforms;android-35" "build-tools;34.0.0" "build-tools;35.0.0"
+
+      - name: Extract project
+        shell: bash
         run: |
           set -euo pipefail
           mkdir -p project
           unzip -q "AutoPlayHub_Android_Studio_Project (1).zip" -d project
 
-      - name: Locate Android project
+      - name: Locate project root
         shell: bash
         run: |
           set -euo pipefail
-
           python3 <<'PY'
           import os
           from pathlib import Path
 
           base = Path("project")
+          settings = list(base.rglob("settings.gradle")) + list(base.rglob("settings.gradle.kts"))
 
-          settings = [
-              *base.rglob("settings.gradle"),
-              *base.rglob("settings.gradle.kts")
+          candidates = [
+              p.parent for p in settings
+              if (p.parent / "app" / "build.gradle").is_file()
+              or (p.parent / "app" / "build.gradle.kts").is_file()
           ]
-
-          candidates = [p.parent for p in settings]
 
           if not candidates:
-              raise SystemExit("ERROR: No Gradle settings file found in the ZIP.")
+              raise SystemExit("No Android app module with a Gradle settings file was found.")
 
-          with_app = [
-              p for p in candidates
-              if (p / "app" / "build.gradle").is_file()
-              or (p / "app" / "build.gradle.kts").is_file()
-          ]
+          selected = min(candidates, key=lambda p: len(p.parts))
+          print("Project root:", selected.resolve())
 
-          selected = min(
-              with_app or candidates,
-              key=lambda p: len(p.parts)
-          )
-
-          print(f"Android project root: {selected.resolve()}")
-
-          with open(os.environ["GITHUB_ENV"], "a") as env:
-              env.write(f"PROJECT_DIR={selected.resolve()}\n")
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"PROJECT_DIR={selected.resolve()}\n")
           PY
 
       - name: Build debug APK
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$PROJECT_DIR"
-
-          echo "Java version:"
           java -version
-
-          echo "Gradle version:"
           gradle --version
-
-          echo "Building APK..."
           gradle --no-daemon --stacktrace assembleDebug
 
-      - name: Collect APK files
+      - name: Collect APK
         shell: bash
         run: |
           set -euo pipefail
-
           mkdir -p apk-artifacts
-
-          find "$PROJECT_DIR" \
-            -type f \
-            -path '*/build/outputs/apk/debug/*.apk' \
-            -print0 |
-          while IFS= read -r -d '' apk; do
-            cp "$apk" "apk-artifacts/$(basename "$apk")"
-          done
-
+          find "$PROJECT_DIR" -type f -path '*/build/outputs/apk/debug/*.apk' -exec cp {} apk-artifacts/ \;
           if ! compgen -G "apk-artifacts/*.apk" > /dev/null; then
-            echo "::error::Build completed but no debug APK was found."
-            find "$PROJECT_DIR" -type d -path '*/build/outputs/*' -print
+            echo "::error::No APK was generated"
             exit 1
           fi
-
-          echo "Generated APK files:"
           ls -lh apk-artifacts/
 
       - name: Upload APK
